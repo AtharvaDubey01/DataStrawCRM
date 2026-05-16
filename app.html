@@ -1,0 +1,545 @@
+<script>
+// ── STATE ────────────────────────────────────────────────────────────────────
+var State = {
+  tickets: [],
+  selectedTicket: null,
+  viewMode: 'all',       // 'all' | 'active' | 'team'
+  filters: {},
+  searchQuery: '',
+  teamMembers: [],
+  editMode: false
+};
+
+// ── BACKEND BRIDGE ───────────────────────────────────────────────────────────
+/**
+ * callBackend(action, payload) — Promise wrapper around google.script.run.
+ * Resolves with parsed data on success, rejects with error message on failure.
+ */
+function callBackend(action, payload) {
+  return new Promise(function(resolve, reject) {
+    google.script.run
+      .withSuccessHandler(function(jsonStr) {
+        try {
+          var res = JSON.parse(jsonStr);
+          if (res.success) resolve(res.data);
+          else reject(res.error || 'Unknown error');
+        } catch (e) { reject('Invalid response from server'); }
+      })
+      .withFailureHandler(function(err) {
+        reject(err.message || String(err));
+      })
+      .handleRequest(action, payload || {});
+  });
+}
+
+// ── UTILITIES ─────────────────────────────────────────────────────────────────
+function timeAgo(dateStr) {
+  if (!dateStr) return '';
+  var d = new Date(dateStr.replace(' ', 'T'));
+  if (isNaN(d)) return dateStr;
+  var diff = Math.floor((Date.now() - d.getTime()) / 1000);
+  if (diff < 60)   return diff + 's ago';
+  if (diff < 3600) return Math.floor(diff/60) + 'm ago';
+  if (diff < 86400)return Math.floor(diff/3600) + 'h ago';
+  return Math.floor(diff/86400) + 'd ago';
+}
+
+function channelIcon(ch) {
+  var map = { WhatsApp:'💬', Instagram:'📸', Facebook:'👍', Emails:'📧', Calls:'📞' };
+  return map[ch] || '📋';
+}
+
+function statusBadgeClass(s) {
+  var map = {
+    'Pending':'pending', 'In Progress':'in-progress',
+    'Waiting on Third Party':'waiting-third', 'Waiting on Customer':'waiting-customer',
+    'Resolved':'resolved'
+  };
+  return 'badge badge-' + (map[s] || 'pending');
+}
+
+function escBadgeClass(l) {
+  return 'badge badge-' + (l||'l1').toLowerCase();
+}
+
+function esc(str) {
+  return String(str||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── LOADING & TOAST ───────────────────────────────────────────────────────────
+function showLoading()  { document.getElementById('loading-overlay').classList.add('visible'); }
+function hideLoading()  { document.getElementById('loading-overlay').classList.remove('visible'); }
+
+function showToast(msg, type) {
+  type = type || 'info';
+  var icons = { success:'✅', error:'❌', info:'ℹ️' };
+  var el = document.createElement('div');
+  el.className = 'toast ' + type;
+  el.innerHTML = '<span class="toast-icon">' + icons[type] + '</span><span>' + esc(msg) + '</span>';
+  var container = document.getElementById('toast-container');
+  container.appendChild(el);
+  setTimeout(function() {
+    el.style.animation = 'toastOut 250ms ease forwards';
+    setTimeout(function() { el.remove(); }, 250);
+  }, 3000);
+}
+
+// ── TEAM MEMBERS ──────────────────────────────────────────────────────────────
+function loadTeamMembers() {
+  callBackend('getTeamMembers', {}).then(function(members) {
+    State.teamMembers = members || [];
+    populateTeamDropdowns();
+  }).catch(function(e) { console.warn('loadTeamMembers:', e); });
+}
+
+function populateTeamDropdowns() {
+  var opts = '<option value="">-- Select --</option>' +
+    State.teamMembers.map(function(m) {
+      return '<option value="' + esc(m.name) + '">' + esc(m.name) + ' (' + esc(m.department) + ')</option>';
+    }).join('');
+  ['modal-assigned-to', 'right-assignee-select'].forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.innerHTML = opts;
+  });
+}
+
+// ── TICKET LIST ───────────────────────────────────────────────────────────────
+function loadAllTickets() {
+  showLoading();
+  callBackend('getAllTickets', {})
+    .then(function(tickets) { State.tickets = tickets || []; applyViewMode(); })
+    .catch(function(e) { showToast('Failed to load tickets: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+function applyViewMode() {
+  var list = State.tickets;
+  if (State.viewMode === 'active') {
+    list = list.filter(function(t) { return t.status !== 'Resolved'; });
+  } else if (State.viewMode === 'team') {
+    var me = document.getElementById('right-assignee-select');
+    var val = me ? me.value : '';
+    if (val) list = list.filter(function(t) { return t.assignedTo === val; });
+  }
+  renderTicketList(list);
+  renderAnalytics(list);
+}
+
+function renderTicketList(tickets) {
+  var container = document.getElementById('ticket-list');
+  if (!tickets || tickets.length === 0) {
+    container.innerHTML = '<div id="list-empty">No tickets found.</div>';
+    return;
+  }
+  container.innerHTML = tickets.map(function(t) {
+    var selected = State.selectedTicket && State.selectedTicket.ticketId === t.ticketId ? ' selected' : '';
+    return '<div class="ticket-card' + selected + '" onclick="selectTicket(\'' + esc(t.ticketId) + '\')" id="card-' + esc(t.ticketId) + '">' +
+      '<div class="ticket-card-top">' +
+        '<span class="ticket-card-id">' + esc(t.ticketId) + '</span>' +
+        '<span class="' + statusBadgeClass(t.status) + '">' + esc(t.status) + '</span>' +
+      '</div>' +
+      '<div class="ticket-card-name">' + esc(t.customerName) + '</div>' +
+      '<div class="ticket-card-bottom">' +
+        '<span class="ticket-card-channel">' + channelIcon(t.channel) + ' ' + esc(t.channel) + '</span>' +
+        '<span class="time-ago">' + timeAgo(t.createdAt) + '</span>' +
+      '</div>' +
+    '</div>';
+  }).join('');
+}
+
+// ── TICKET DETAIL ─────────────────────────────────────────────────────────────
+function selectTicket(ticketId) {
+  showLoading();
+  callBackend('getTicketById', { ticketId: ticketId })
+    .then(function(ticket) {
+      State.selectedTicket = ticket;
+      State.editMode = false;
+      renderTicketDetail(ticket);
+      highlightCard(ticketId);
+      if (ticket.orderId) loadOrderInfo(ticket.orderId);
+      document.getElementById('app').classList.add('show-detail');
+    })
+    .catch(function(e) { showToast('Error loading ticket: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+function highlightCard(ticketId) {
+  document.querySelectorAll('.ticket-card').forEach(function(c) { c.classList.remove('selected'); });
+  var card = document.getElementById('card-' + ticketId);
+  if (card) card.classList.add('selected');
+}
+
+function renderTicketDetail(ticket) {
+  var html = '<div class="ticket-detail-header">' +
+    '<div>' +
+      '<button id="back-btn" class="btn btn-ghost" onclick="goBack()">← Back</button>' +
+      '<h2>' + esc(ticket.ticketId) + '</h2>' +
+      '<div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">' +
+        '<span class="' + statusBadgeClass(ticket.status) + '">' + esc(ticket.status) + '</span>' +
+        '<span class="' + escBadgeClass(ticket.escalationLevel) + '">' + esc(ticket.escalationLevel) + '</span>' +
+      '</div>' +
+    '</div>' +
+    '<div class="detail-actions">' +
+      '<button class="btn btn-ghost" onclick="enableEditMode()">✏️ Edit</button>' +
+      '<button class="btn btn-danger" onclick="confirmDelete(\'' + esc(ticket.ticketId) + '\')">🗑 Delete</button>' +
+      '<button class="btn btn-success" onclick="exportCSV()">⬇ Export CSV</button>' +
+    '</div>' +
+  '</div>';
+
+  // Core info card (VIEW mode)
+  html += '<div class="detail-card" id="detail-view">' +
+    '<h4>Customer & Contact</h4>' +
+    '<div class="fields-grid">' +
+      field('Customer Name', ticket.customerName) +
+      field('Email', ticket.email) +
+      field('Phone', ticket.phone) +
+      field('Channel', channelIcon(ticket.channel) + ' ' + ticket.channel) +
+      field('Assigned To', ticket.assignedTo || '—') +
+      field('Order ID', ticket.orderId || '—', 'mono') +
+      field('Created', ticket.createdAt) +
+      field('Updated', ticket.updatedAt) +
+    '</div>' +
+  '</div>';
+
+  html += '<div class="detail-card" id="detail-view2">' +
+    '<h4>Issue Details</h4>' +
+    '<div class="fields-grid">' +
+      field('Query Theme', ticket.queryTheme || '—') +
+      field('Action Taken', ticket.actionTaken || '—') +
+      '<div class="field field-full">' +
+        '<label>Issue Description</label>' +
+        '<div class="val text-area-val">' + esc(ticket.issueDescription) + '</div>' +
+      '</div>' +
+      '<div class="field field-full">' +
+        '<label>Resolution Notes</label>' +
+        '<div class="val text-area-val">' + esc(ticket.resolutionNotes || '—') + '</div>' +
+      '</div>' +
+    '</div>' +
+  '</div>';
+
+  // Escalation history
+  if (ticket.escalationHistory) {
+    var lines = ticket.escalationHistory.split('\n').filter(Boolean);
+    html += '<div class="detail-card">' +
+      '<h4>Escalation History</h4>' +
+      lines.map(function(l) { return '<div class="history-line">' + esc(l) + '</div>'; }).join('') +
+    '</div>';
+  }
+
+  // Order info placeholder
+  html += '<div id="order-info-section"></div>';
+
+  // Edit form (hidden initially)
+  html += buildEditForm(ticket);
+
+  document.getElementById('center-panel').innerHTML = html;
+}
+
+function field(label, value, extra) {
+  return '<div class="field' + (extra === 'full' ? ' field-full' : '') + '">' +
+    '<label>' + esc(label) + '</label>' +
+    '<div class="val' + (extra === 'mono' ? ' mono' : '') + '">' + esc(value) + '</div>' +
+  '</div>';
+}
+
+function buildEditForm(t) {
+  var statusOpts = ['Pending','In Progress','Waiting on Third Party','Waiting on Customer','Resolved']
+    .map(function(s) { return '<option value="' + s + '"' + (t.status===s?' selected':'') + '>' + s + '</option>'; }).join('');
+  var escOpts = ['L1','L2','L3']
+    .map(function(l) { return '<option value="' + l + '"' + (t.escalationLevel===l?' selected':'') + '>' + l + '</option>'; }).join('');
+  var chOpts = ['WhatsApp','Instagram','Facebook','Emails','Calls']
+    .map(function(c) { return '<option value="' + c + '"' + (t.channel===c?' selected':'') + '>' + c + '</option>'; }).join('');
+  var teamOpts = '<option value="">-- None --</option>' +
+    State.teamMembers.map(function(m) { return '<option value="' + esc(m.name) + '"' + (t.assignedTo===m.name?' selected':'') + '>' + esc(m.name) + '</option>'; }).join('');
+
+  return '<div class="detail-card" id="edit-form" style="display:none">' +
+    '<h4>Edit Ticket</h4>' +
+    '<div class="fields-grid">' +
+      editField('customerName', 'Customer Name', t.customerName, 'input') +
+      editField('email', 'Email', t.email, 'input') +
+      editField('phone', 'Phone', t.phone, 'input') +
+      '<div class="field"><label>Channel</label><select class="edit-input" id="edit-channel">' + chOpts + '</select></div>' +
+      '<div class="field"><label>Status</label><select class="edit-input" id="edit-status">' + statusOpts + '</select></div>' +
+      '<div class="field"><label>Escalation Level</label><select class="edit-input" id="edit-escalation">' + escOpts + '</select></div>' +
+      '<div class="field"><label>Assigned To</label><select class="edit-input" id="edit-assigned">' + teamOpts + '</select></div>' +
+      editField('orderId', 'Order ID', t.orderId, 'input') +
+      editField('queryTheme', 'Query Theme', t.queryTheme, 'input', 'full') +
+      editField('actionTaken', 'Action Taken', t.actionTaken, 'input', 'full') +
+      editFieldTA('issueDescription', 'Issue Description', t.issueDescription) +
+      editFieldTA('resolutionNotes', 'Resolution Notes', t.resolutionNotes) +
+    '</div>' +
+    '<div class="detail-actions" style="margin-top:16px">' +
+      '<button class="btn btn-primary" onclick="saveTicket()">💾 Save</button>' +
+      '<button class="btn btn-ghost" onclick="disableEditMode()">✕ Cancel</button>' +
+    '</div>' +
+  '</div>';
+}
+
+function editField(id, label, val, type, full) {
+  return '<div class="field' + (full?' field-full':'') + '">' +
+    '<label>' + esc(label) + '</label>' +
+    '<input type="text" class="edit-input" id="edit-' + id + '" value="' + esc(val||'') + '">' +
+  '</div>';
+}
+
+function editFieldTA(id, label, val) {
+  return '<div class="field field-full">' +
+    '<label>' + esc(label) + '</label>' +
+    '<textarea class="edit-input" id="edit-' + id + '">' + esc(val||'') + '</textarea>' +
+  '</div>';
+}
+
+function enableEditMode() {
+  document.getElementById('detail-view').style.display  = 'none';
+  document.getElementById('detail-view2').style.display = 'none';
+  document.getElementById('edit-form').style.display    = 'block';
+  State.editMode = true;
+}
+
+function disableEditMode() {
+  document.getElementById('detail-view').style.display  = '';
+  document.getElementById('detail-view2').style.display = '';
+  document.getElementById('edit-form').style.display    = 'none';
+  State.editMode = false;
+}
+
+function saveTicket() {
+  if (!State.selectedTicket) return;
+  var data = {
+    customerName:     document.getElementById('edit-customerName').value.trim(),
+    email:            document.getElementById('edit-email').value.trim(),
+    phone:            document.getElementById('edit-phone').value.trim(),
+    channel:          document.getElementById('edit-channel').value,
+    status:           document.getElementById('edit-status').value,
+    escalationLevel:  document.getElementById('edit-escalation').value,
+    assignedTo:       document.getElementById('edit-assigned').value,
+    orderId:          document.getElementById('edit-orderId').value.trim(),
+    queryTheme:       document.getElementById('edit-queryTheme').value.trim(),
+    actionTaken:      document.getElementById('edit-actionTaken').value.trim(),
+    issueDescription: document.getElementById('edit-issueDescription').value.trim(),
+    resolutionNotes:  document.getElementById('edit-resolutionNotes').value.trim()
+  };
+  showLoading();
+  callBackend('updateTicket', { ticketId: State.selectedTicket.ticketId, data: data })
+    .then(function(updated) {
+      State.selectedTicket = updated;
+      showToast('Ticket updated successfully!', 'success');
+      renderTicketDetail(updated);
+      loadAllTickets();
+    })
+    .catch(function(e) { showToast('Update failed: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+function confirmDelete(ticketId) {
+  if (!confirm('Delete ticket ' + ticketId + '? This cannot be undone.')) return;
+  showLoading();
+  callBackend('deleteTicket', { ticketId: ticketId })
+    .then(function() {
+      showToast('Ticket deleted.', 'success');
+      State.selectedTicket = null;
+      document.getElementById('center-panel').innerHTML = emptyState();
+      loadAllTickets();
+    })
+    .catch(function(e) { showToast('Delete failed: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+function emptyState() {
+  return '<div id="empty-state"><div class="empty-icon">🎫</div><h3>Select a Ticket</h3><p>Choose a ticket from the list to view its details.</p></div>';
+}
+
+// ── ORDER INFO ────────────────────────────────────────────────────────────────
+function loadOrderInfo(orderId) {
+  if (!orderId || orderId === '—') return;
+  callBackend('getOrderById', { orderId: orderId })
+    .then(function(order) {
+      var html = '<div class="detail-card"><h4>Linked Order</h4>' +
+        '<div class="order-card">' +
+          '<div class="order-field"><label>Order ID</label><span>' + esc(order.orderId) + '</span></div>' +
+          '<div class="order-field"><label>Product</label><span>' + esc(order.product) + '</span></div>' +
+          '<div class="order-field"><label>Amount</label><span>₹' + esc(order.amount) + '</span></div>' +
+          '<div class="order-field"><label>Order Date</label><span>' + esc(order.orderDate) + '</span></div>' +
+          '<div class="order-field"><label>Status</label><span>' + esc(order.orderStatus) + '</span></div>' +
+          '<div class="order-field"><label>Customer</label><span>' + esc(order.customerName) + '</span></div>' +
+        '</div></div>';
+      var sec = document.getElementById('order-info-section');
+      if (sec) sec.innerHTML = html;
+    })
+    .catch(function() {
+      var sec = document.getElementById('order-info-section');
+      if (sec) sec.innerHTML = '<div class="detail-card"><h4>Linked Order</h4><p class="no-ticket-msg">Order not found.</p></div>';
+    });
+}
+
+// ── ANALYTICS (right panel) ───────────────────────────────────────────────────
+function renderAnalytics(tickets) {
+  var counts = { Pending:0, 'In Progress':0, 'Waiting on Third Party':0, 'Waiting on Customer':0, Resolved:0 };
+  (tickets||[]).forEach(function(t) { if (counts[t.status] !== undefined) counts[t.status]++; });
+  var total = tickets ? tickets.length : 0;
+  var colors = { Pending:'#f59e0b', 'In Progress':'#3b82f6', 'Waiting on Third Party':'#f97316', 'Waiting on Customer':'#8b5cf6', Resolved:'#10b981' };
+  var html = Object.keys(counts).map(function(s) {
+    var pct = total ? Math.round((counts[s]/total)*100) : 0;
+    return '<div class="stat-row">' +
+      '<span class="stat-label" title="' + s + '">' + s + '</span>' +
+      '<div class="stat-bar-wrap"><div class="stat-bar" style="width:' + pct + '%;background:' + colors[s] + '"></div></div>' +
+      '<span class="stat-count">' + counts[s] + '</span>' +
+    '</div>';
+  }).join('');
+  var el = document.getElementById('analytics-bars');
+  if (el) el.innerHTML = html || '<p class="no-ticket-msg">No data.</p>';
+  var tot = document.getElementById('analytics-total');
+  if (tot) tot.textContent = 'Total: ' + total;
+}
+
+// ── SEARCH ────────────────────────────────────────────────────────────────────
+var searchTimer = null;
+function searchHandler() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(function() {
+    var q = document.getElementById('global-search').value.trim();
+    State.searchQuery = q;
+    if (!q) { loadAllTickets(); return; }
+    showLoading();
+    callBackend('searchTickets', { query: q })
+      .then(function(res) { State.tickets = res||[]; renderTicketList(State.tickets); renderAnalytics(State.tickets); })
+      .catch(function(e) { showToast('Search error: ' + e, 'error'); })
+      .finally(hideLoading);
+  }, 300);
+}
+
+// ── FILTERS ───────────────────────────────────────────────────────────────────
+function applyFilters() {
+  var params = {
+    status:          document.getElementById('filter-status').value,
+    channel:         document.getElementById('filter-channel').value,
+    escalationLevel: document.getElementById('filter-escalation').value,
+    startDate:       document.getElementById('filter-start').value,
+    endDate:         document.getElementById('filter-end').value
+  };
+  showLoading();
+  callBackend('filterTickets', params)
+    .then(function(res) { State.tickets = res||[]; renderTicketList(State.tickets); renderAnalytics(State.tickets); })
+    .catch(function(e) { showToast('Filter error: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+function clearFilters() {
+  ['filter-status','filter-channel','filter-escalation'].forEach(function(id) {
+    document.getElementById(id).value = '';
+  });
+  ['filter-start','filter-end'].forEach(function(id) {
+    document.getElementById(id).value = '';
+  });
+  document.getElementById('global-search').value = '';
+  State.filters = {}; State.searchQuery = '';
+  loadAllTickets();
+}
+
+// ── VIEW MODE ─────────────────────────────────────────────────────────────────
+function switchViewMode(mode) {
+  State.viewMode = mode;
+  document.querySelectorAll('.view-btn').forEach(function(b) { b.classList.remove('active'); });
+  document.getElementById('view-' + mode).classList.add('active');
+  applyViewMode();
+}
+
+// ── MODAL ─────────────────────────────────────────────────────────────────────
+function openModal() {
+  document.getElementById('modal-backdrop').classList.add('open');
+  document.getElementById('modal-form').reset();
+  clearModalErrors();
+}
+
+function closeModal() { document.getElementById('modal-backdrop').classList.remove('open'); }
+
+function clearModalErrors() {
+  document.querySelectorAll('#modal-form .error').forEach(function(el) { el.classList.remove('error'); });
+}
+
+function submitNewTicket() {
+  clearModalErrors();
+  var fields = ['m-name','m-email','m-phone','m-issue'];
+  var data = {
+    customerName:     document.getElementById('m-name').value.trim(),
+    email:            document.getElementById('m-email').value.trim(),
+    phone:            document.getElementById('m-phone').value.trim(),
+    channel:          document.getElementById('m-channel').value,
+    orderId:          document.getElementById('m-order').value.trim(),
+    queryTheme:       document.getElementById('m-query').value.trim(),
+    actionTaken:      document.getElementById('m-action').value.trim(),
+    issueDescription: document.getElementById('m-issue').value.trim(),
+    assignedTo:       document.getElementById('modal-assigned-to').value,
+    escalationLevel:  document.getElementById('m-escalation').value,
+    status:           'Pending'
+  };
+  var valid = true;
+  if (!data.customerName) { document.getElementById('m-name').classList.add('error'); valid=false; }
+  if (!data.email)        { document.getElementById('m-email').classList.add('error'); valid=false; }
+  if (!data.phone)        { document.getElementById('m-phone').classList.add('error'); valid=false; }
+  if (!data.issueDescription) { document.getElementById('m-issue').classList.add('error'); valid=false; }
+  if (!valid) { showToast('Please fill in all required fields.', 'error'); return; }
+
+  showLoading();
+  callBackend('createTicket', data)
+    .then(function(ticket) {
+      showToast('Ticket ' + ticket.ticketId + ' created!', 'success');
+      closeModal();
+      loadAllTickets();
+      selectTicket(ticket.ticketId);
+    })
+    .catch(function(e) { showToast('Create failed: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+// ── QUICK ESCALATION (right panel) ───────────────────────────────────────────
+function quickEscalate() {
+  if (!State.selectedTicket) { showToast('Select a ticket first.', 'info'); return; }
+  var assignee = document.getElementById('right-assignee-select').value;
+  var level    = document.getElementById('right-esc-level').value;
+  if (!assignee && !level) { showToast('Select an assignee or level.', 'info'); return; }
+  var data = {};
+  if (assignee) data.assignedTo      = assignee;
+  if (level)    data.escalationLevel = level;
+  showLoading();
+  callBackend('updateTicket', { ticketId: State.selectedTicket.ticketId, data: data })
+    .then(function(updated) {
+      State.selectedTicket = updated;
+      showToast('Escalated successfully!', 'success');
+      renderTicketDetail(updated);
+      loadAllTickets();
+    })
+    .catch(function(e) { showToast('Escalation failed: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+// ── EXPORT CSV ────────────────────────────────────────────────────────────────
+function exportCSV() {
+  showLoading();
+  callBackend('exportCSV', {})
+    .then(function(csv) {
+      var a = document.createElement('a');
+      a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
+      a.download = 'tickets_export.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      showToast('CSV exported!', 'success');
+    })
+    .catch(function(e) { showToast('Export failed: ' + e, 'error'); })
+    .finally(hideLoading);
+}
+
+// ── MOBILE BACK ───────────────────────────────────────────────────────────────
+function goBack() { document.getElementById('app').classList.remove('show-detail'); }
+
+// ── INIT ──────────────────────────────────────────────────────────────────────
+document.addEventListener('DOMContentLoaded', function() {
+  loadAllTickets();
+  loadTeamMembers();
+  document.getElementById('global-search').addEventListener('input', searchHandler);
+  document.addEventListener('keydown', function(e) {
+    if (e.key === 'Escape') closeModal();
+  });
+});
+</script>

@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DatastrawCRM — Customer Support Ticketing</title>
+  <meta name="description" content="DatastrawCRM: a Google Apps Script powered customer support ticketing system with real-time ticket management, search, filters, and analytics." />
+  <?!= include('styles'); ?>
+</head>
+<body>
+
+<div id="app">
+
+  <!-- ── HEADER ──────────────────────────────────────────────────────────── -->
+  <header id="header">
+    <span class="logo">DatastrawCRM</span>
+
+    <div id="search-wrap">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
+           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+      </svg>
+      <input id="global-search" type="text" placeholder="Search tickets, customers, orders…" autocomplete="off" />
+    </div>
+
+    <div class="header-actions">
+      <button id="view-all"    class="view-btn active" onclick="switchViewMode('all')">All Tickets</button>
+      <button id="view-active" class="view-btn"        onclick="switchViewMode('active')">Active Only</button>
+      <button id="view-team"   class="view-btn"        onclick="switchViewMode('team')">By Team</button>
+      <button id="btn-new-ticket" onclick="openModal()">+ New Ticket</button>
+    </div>
+  </header>
+
+  <!-- ── MAIN ────────────────────────────────────────────────────────────── -->
+  <div id="main">
+
+    <!-- LEFT PANEL: ticket list + filters -->
+    <aside id="left-panel">
+      <div id="filter-bar">
+        <div class="filter-row">
+          <select id="filter-status" class="filter-select">
+            <option value="">All Statuses</option>
+            <option>Pending</option>
+            <option>In Progress</option>
+            <option>Waiting on Third Party</option>
+            <option>Waiting on Customer</option>
+            <option>Resolved</option>
+          </select>
+          <select id="filter-channel" class="filter-select">
+            <option value="">All Channels</option>
+            <option>WhatsApp</option>
+            <option>Instagram</option>
+            <option>Facebook</option>
+            <option>Emails</option>
+            <option>Calls</option>
+          </select>
+        </div>
+        <div class="filter-row">
+          <select id="filter-escalation" class="filter-select">
+            <option value="">All Levels</option>
+            <option>L1</option>
+            <option>L2</option>
+            <option>L3</option>
+          </select>
+        </div>
+        <div class="filter-row">
+          <label>From</label>
+          <input id="filter-start" class="date-input" type="date" />
+          <label>To</label>
+          <input id="filter-end"   class="date-input" type="date" />
+        </div>
+        <div class="filter-row">
+          <button id="btn-apply-filter" onclick="applyFilters()">Apply Filters</button>
+          <button id="btn-clear-filter" onclick="clearFilters()">Clear</button>
+        </div>
+      </div>
+
+      <div id="ticket-list">
+        <div id="list-empty" style="color:var(--muted);text-align:center;padding:40px 12px;">Loading tickets…</div>
+      </div>
+    </aside>
+
+    <!-- CENTER PANEL: ticket detail -->
+    <main id="center-panel">
+      <div id="empty-state">
+        <div class="empty-icon">🎫</div>
+        <h3>Select a Ticket</h3>
+        <p>Choose a ticket from the list on the left to view its full details.</p>
+      </div>
+    </main>
+
+    <!-- RIGHT PANEL: analytics + quick escalation + transcripts -->
+    <aside id="right-panel">
+
+      <!-- Analytics -->
+      <div class="panel-section">
+        <h4>📊 Ticket Analytics <span id="analytics-total" style="float:right;font-family:'Space Mono',monospace;font-size:10px;color:var(--muted)"></span></h4>
+        <div id="analytics-bars"><p class="no-ticket-msg">Loading…</p></div>
+      </div>
+
+      <!-- Quick Escalation -->
+      <div class="panel-section">
+        <h4>⚡ Quick Escalation</h4>
+        <div class="escalate-form">
+          <select id="right-assignee-select">
+            <option value="">Reassign to…</option>
+          </select>
+          <select id="right-esc-level">
+            <option value="">Change Level…</option>
+            <option>L1</option>
+            <option>L2</option>
+            <option>L3</option>
+          </select>
+          <button class="btn btn-primary" onclick="quickEscalate()">Apply</button>
+        </div>
+      </div>
+
+      <!-- Notes / Transcripts placeholder -->
+      <div class="panel-section">
+        <h4>📝 Notes &amp; Transcripts</h4>
+        <div id="transcripts-area">
+          <p class="no-ticket-msg">Select a ticket to view notes.</p>
+        </div>
+      </div>
+
+    </aside>
+  </div><!-- /#main -->
+</div><!-- /#app -->
+
+<!-- ── NEW TICKET MODAL ─────────────────────────────────────────────────────── -->
+<div id="modal-backdrop" onclick="if(event.target===this)closeModal()">
+  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-header">
+      <h2 id="modal-title">Create New Ticket</h2>
+      <button id="btn-close-modal" onclick="closeModal()" aria-label="Close">×</button>
+    </div>
+
+    <form id="modal-form" onsubmit="event.preventDefault();submitNewTicket()">
+      <div class="modal-grid">
+
+        <div class="modal-field">
+          <label for="m-name">Customer Name <span style="color:var(--danger)">*</span></label>
+          <input id="m-name" type="text" placeholder="Jane Doe" />
+        </div>
+
+        <div class="modal-field">
+          <label for="m-email">Email <span style="color:var(--danger)">*</span></label>
+          <input id="m-email" type="email" placeholder="jane@example.com" />
+        </div>
+
+        <div class="modal-field">
+          <label for="m-phone">Phone <span style="color:var(--danger)">*</span></label>
+          <input id="m-phone" type="tel" placeholder="+91 98765 43210" />
+        </div>
+
+        <div class="modal-field">
+          <label for="m-channel">Channel</label>
+          <select id="m-channel">
+            <option>WhatsApp</option>
+            <option>Instagram</option>
+            <option>Facebook</option>
+            <option>Emails</option>
+            <option>Calls</option>
+          </select>
+        </div>
+
+        <div class="modal-field">
+          <label for="m-order">Order ID</label>
+          <input id="m-order" type="text" placeholder="ORD-12345" />
+        </div>
+
+        <div class="modal-field">
+          <label for="m-query">Query Theme</label>
+          <input id="m-query" type="text" placeholder="Refund request, delivery delay…" />
+        </div>
+
+        <div class="modal-field full">
+          <label for="m-action">Action Taken</label>
+          <input id="m-action" type="text" placeholder="Steps already taken…" />
+        </div>
+
+        <div class="modal-field full">
+          <label for="m-issue">Issue Description <span style="color:var(--danger)">*</span></label>
+          <textarea id="m-issue" placeholder="Describe the customer's issue in detail…"></textarea>
+        </div>
+
+        <div class="modal-field">
+          <label for="modal-assigned-to">Assigned To</label>
+          <select id="modal-assigned-to">
+            <option value="">-- Select Team Member --</option>
+          </select>
+        </div>
+
+        <div class="modal-field">
+          <label for="m-escalation">Escalation Level</label>
+          <select id="m-escalation">
+            <option value="L1">L1 — First Line</option>
+            <option value="L2">L2 — Supervisor</option>
+            <option value="L3">L3 — Management</option>
+          </select>
+        </div>
+
+      </div><!-- /.modal-grid -->
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-ghost" onclick="closeModal()">Cancel</button>
+        <button type="submit" class="btn btn-primary">Create Ticket</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- ── TOAST CONTAINER ──────────────────────────────────────────────────────── -->
+<div id="toast-container" aria-live="polite"></div>
+
+<!-- ── LOADING OVERLAY ──────────────────────────────────────────────────────── -->
+<div id="loading-overlay" aria-label="Loading">
+  <div class="spinner"></div>
+</div>
+
+<?!= include('app'); ?>
+</body>
+</html>
